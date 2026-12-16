@@ -1,3 +1,36 @@
+# 12 月 11 日 · 单 P 约 35 QPS 的实测配置
+
+复现这两轮请使用 [serve-35qps.sh](serve-35qps.sh) 和 [p90-client.py](p90-client.py)。下方 12 月 8 日的 run.sh 和 prefill.patch 内置启动参数仅对应早期版本。实测版使用 HIXL EPLB、C2 blocked pages、FlashMLA native 路径、65536 上下文、0.90 显存比例、MooncakeConnectorV2 单连接器和 D DP16 配置。单 P 请求不包含真实 D 推理。
+
+| 轮次 | 成功 / 失败 | 秒 | QPS | TTFT 样本 | TTFT P50 / P99（秒） |
+| --- | --- | --- | --- | --- | --- |
+| 首轮 | 20000 / 0 | 574.559 | 34.8093 | 16144 | 2.626 / 4.169 |
+| 复测 | 20000 / 0 | 572.085 | 34.9598 | 16210 | 2.624 / 3.964 |
+
+两轮共用 8 张 A5、同一个服务进程组。CC96，RR 不限，61440 输入、55296 共享前缀、输出 1。使用 completions Token IDs，每轮生成独立盐。TTFT 只统计能提取首个非空输出的请求。另测 RR40 的两轮为 36.62、36.63 QPS，不能混用。
+
+## 复现步骤
+
+实测镜像 ID 为 `sha256:f783efcf64033c686b9cdf28c1ac9aa1a4e587ef91671fc72e1fe7c85214dd92`。它与早期示例的镜像 ID 不同，但两者有序 RootFS 层列表完全一致。直接从实测容器核对了补丁内 8 个 Python 文件的 SHA-256。启动脚本原文 SHA-256 为 `523e6caf9c4e8803b9eb456d2bdce6e93e6c26717024b9c1b29309cd019c66df`。实测容器使用 host 网络、host IPC、特权模式及宿主机驱动、设备和 HCCN 配置。需在具备这些依赖和访问权限的专用 A5 环境运行。只加载可信模型。
+
+在已按上述条件准备好的实测镜像容器中，挂载本目录、权重和历史数据集。进入本目录，设置 HOST_IP、NIC、MODEL_DIR 和 DATASET。第一个终端启动 P，第二个终端等服务就绪后顺序运行两轮。无需启动本目录中的 MMC 服务。
+
+```bash
+bash serve-35qps.sh "$HOST_IP" "$NIC" "$MODEL_DIR"
+```
+
+```bash
+set -e
+curl -fsS "http://$HOST_IP:29480/health"
+for round in 1 2; do
+    python3 -u p90-client.py "$HOST_IP" 29480 96 "cc96-round-$round" --dataset "$DATASET"
+done
+```
+
+客户端保留历史发包和统计逻辑，改为显式指定数据集，并在发压前校验前 20000 行原始字节 SHA-256 为 `0669022a381a3c9ffee6154c6fa74d17278c4da3babfd672e83c68315ce015a6`。检查 result.json 的 completed=20000、failed=0、total_output_tokens=20000。镜像、数据、权重和外部算子不随仓库发布。以上为历史实测，尚未从此分支重跑。
+
+---
+
 # A5 EP8 Prefill · 历史优化版源码包
 
 [查看原始 17 文件提交](https://github.com/moonseeker1/vllm-ascend/commit/084f4f5c929e7a9483566c0ee7a329acccd07b3a) · [完整 git am 补丁](./prefill.patch)
