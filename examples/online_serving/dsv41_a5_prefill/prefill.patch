@@ -1,0 +1,547 @@
+From 084f4f5c929e7a9483566c0ee7a329acccd07b3a Mon Sep 17 00:00:00 2001
+From: xutianyu <xty02324688@antgroup.com>
+Date: Wed, 16 Dec 2026 11:38:31 +0800
+Subject: [PATCH] perf: restore DeepSeek V4.1 Flash A5 EP8 prefill
+ optimizations
+
+Include Engram row staging, projection and DSL warmup, fused inverse RoPE integration and a pinned single-P deployment recipe.
+
+Signed-off-by: xutianyu <xty02324688@antgroup.com>
+---
+ .../online_serving/dsv41_a5_prefill/README.md | 36 +++++++++++++
+ .../dsv41_a5_prefill/image-source.sha256      |  8 +++
+ .../online_serving/dsv41_a5_prefill/meta.sh   | 10 ++++
+ .../dsv41_a5_prefill/mmc-local.conf           | 10 ++++
+ .../dsv41_a5_prefill/mmc-meta.conf            |  4 ++
+ examples/online_serving/dsv41_a5_prefill/mode |  1 +
+ .../online_serving/dsv41_a5_prefill/run.sh    | 30 +++++++++++
+ .../online_serving/dsv41_a5_prefill/serve.sh  | 51 +++++++++++++++++++
+ .../online_serving/dsv41_a5_prefill/start.sh  | 24 +++++++++
+ vllm_ascend/ascend_config.py                  |  1 +
+ vllm_ascend/attention/dsa_v41.py              |  4 ++
+ vllm_ascend/attention/ir_ab.py                | 43 ++++++++++++++++
+ .../models/deepseek_v41/c2_projection.py      | 23 +++++----
+ .../models/deepseek_v41/cannbot_warmup.py     | 43 ++++++++++++++++
+ vllm_ascend/models/deepseek_v41/compressor.py |  6 ++-
+ .../models/deepseek_v41/engram/edp_buffer.py  | 15 +++++-
+ .../models/deepseek_v41/engram/embedding.py   | 15 ++++--
+ 17 files changed, 308 insertions(+), 16 deletions(-)
+ create mode 100644 examples/online_serving/dsv41_a5_prefill/README.md
+ create mode 100644 examples/online_serving/dsv41_a5_prefill/image-source.sha256
+ create mode 100755 examples/online_serving/dsv41_a5_prefill/meta.sh
+ create mode 100644 examples/online_serving/dsv41_a5_prefill/mmc-local.conf
+ create mode 100644 examples/online_serving/dsv41_a5_prefill/mmc-meta.conf
+ create mode 100644 examples/online_serving/dsv41_a5_prefill/mode
+ create mode 100755 examples/online_serving/dsv41_a5_prefill/run.sh
+ create mode 100755 examples/online_serving/dsv41_a5_prefill/serve.sh
+ create mode 100755 examples/online_serving/dsv41_a5_prefill/start.sh
+ create mode 100644 vllm_ascend/attention/ir_ab.py
+ create mode 100644 vllm_ascend/models/deepseek_v41/cannbot_warmup.py
+
+diff --git a/examples/online_serving/dsv41_a5_prefill/README.md b/examples/online_serving/dsv41_a5_prefill/README.md
+new file mode 100644
+index 0000000..cb49418
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/README.md
+@@ -0,0 +1,36 @@
++# DeepSeek V4.1 Flash · Ascend A5 单 P（EP8）
++
++本目录保存 2026-12-08 的 row8、EPLB 和 C2/DSL 预热版本。适用范围为 8 张 A5 的 Prefill 生产端。分支从 vllm-ascend `59943b958535335707995ae40aa6af7a8ff23d0f` 起步，配套 vLLM 为 `c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15`。
++
++## 代码和运行路径
++
++| 位置 | 行为与限制 |
++| --- | --- |
++| `vllm_ascend/ascend_config.py` | 解析 Engram EP8 行切分开关，具体启动参数见 [serve.sh](serve.sh)。 |
++| `models/deepseek_v41/engram/{embedding,edp_buffer}.py` | 跨 DP 行切分和远端行读取。要求 EDP8、TP1、原生 24×256 MXFP8，关闭 CPU offload 与 DP 共享内存。依赖 DeepEP EngramBuffer。 |
++| `models/deepseek_v41/{compressor,c2_projection}.py` | C2 BF16 投影使用 FP32 累加。M ≤ 192 走回退路径，预编译逐行覆盖 193 至 max_tokens，生成代码由编译器去重。 |
++| `models/deepseek_v41/cannbot_warmup.py` | 各 worker 初始化 QW、MLA、QLI、QSLI 的可调用缓存。通过 DSV41_PREWARM_CANNBOTDSL=1 启用，预热本身不执行推理。 |
++| `attention/{dsa_v41,ir_ab}.py` | 符合形状、精度和连续性要求的 Prefill 使用逆 RoPE 与 MX 量化融合路径。mode 文件首字节 1 为启用，0 为回退，2 为差异诊断。模块加载时仍需要共享库。 |
++
++后四行的路径相对于 `vllm_ascend/`。MegaMoE、MegaGate、MegaMHC、MHC FP8 handoff、动态 EPLB 和多流能力由依赖栈提供，启动脚本启用对应配置。EPLB 采用 32 个冗余专家、窗口 100、间隔 1000、异步重排和 Prefill 负载采集。没有改写路由来强制均衡。
++
++## 复现
++
++1. 在 Linux A5 主机准备匹配的驱动、8 张空闲设备、可信的 DeepSeek V4.1 Flash 模型目录和已导入的历史镜像。镜像标签为 `dsv41-ascend-private:59943b958-a5-p-row8-eplb-20261208-c2dsl`，完整 ID 见 [run.sh](run.sh)。脚本只使用本地精确 ID。使用原有运行环境中的 DeepGEMM、DeepEP、CannBotDSL、ops、memcache-hybrid 和 /opt/dsv41/kfp32.so。仓库没有分发镜像、二进制或权重。仅安装通用 wheel 无法复现。
++2. 在仓库根目录核对原始文件，然后替换下列主机、网卡和权重路径变量。脚本以只读挂载覆盖容器中的 8 个源码文件和部署配置，保留原镜像的其余依赖。脚本启用了 trust_remote_code，仅加载可信权重。
++
++```bash
++recipe=examples/online_serving/dsv41_a5_prefill
++sha256sum -c "$recipe/image-source.sha256"
++export HOST_IP="<host IPv4>" NIC="<network interface>" MODEL_DIR="<absolute model directory>"
++bash "$recipe/run.sh"
++```
++
++3. [start.sh](start.sh) 在临时目录生成 MMC 配置，启动元数据服务并等待 30591、30592 就绪。预留 30593、29400、33361、23270 以及 serve.sh 所列通信端口。当前模板用于独立单 P。接已有集群前须统一 MMC 拓扑、地址与对端 KV 配置。
++4. 检查日志中的 C2_PRECOMPILE complete、DSL_WARM complete 和符合条件请求的 IR_ACTIVE。执行 `curl -fsS "http://$HOST_IP:29400/health"`，再核对 metrics 中各 engine 请求数、缓存命中及抢占。健康检查不验证推理准确性。
++
++## 对照与验收
++
++服务为 DP8、TP1、EP8、API8、Eager，启用分块 Prefill、前缀缓存、DSpark 投 5 和 MooncakeConnectorV2 + AscendStoreConnector。每 rank 16 条、8192 tokens，显存比例 0.93。对照时固定输入顺序、模板、长度、并发与请求率，分别隔离缓存盐值。报告首次编译时间和正式轮 TTFT、完成数、错误数及 QPS。先验证融合与回退路径的数值差异，再验证真实 P/D 输出。
++
++image-source.sha256 对应历史镜像内的原始 8 个 Python 文件。新增的 run.sh 是复现入口，未在新机器上实测。这里没有宣称单项收益或精度验收通过。
+diff --git a/examples/online_serving/dsv41_a5_prefill/image-source.sha256 b/examples/online_serving/dsv41_a5_prefill/image-source.sha256
+new file mode 100644
+index 0000000..93d033d
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/image-source.sha256
+@@ -0,0 +1,8 @@
++94603e14fdeabb23997fe90fbcd4284792742d053f7075cabb0002f847b3c816  vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
++d27530c7b9b18cae26df4923fa3b6839cd4a477eef5cb1372bb658ccce37178e  vllm_ascend/models/deepseek_v41/engram/embedding.py
++db0d53175892d0c74e440f514c3b5fd6b363074815f0af3f995ef0c6c218961b  vllm_ascend/models/deepseek_v41/c2_projection.py
++a8dd6829a292033b593c063257f85f10373d8db510f6c83d58a9111cb533ff82  vllm_ascend/models/deepseek_v41/compressor.py
++87b3dbbdae97faad0a810743d1f90302bf29eead2b3f4241d732bc55bdd06f0c  vllm_ascend/models/deepseek_v41/cannbot_warmup.py
++9f917b0577e3308782c5127a4402691f89b7534a97522d84bfb29bbee55770e1  vllm_ascend/attention/dsa_v41.py
++a4b8d407c6a7d691f9bed15e231a1d4d10da45ab30c9085a07731b3c69e2c6f9  vllm_ascend/attention/ir_ab.py
++8fc030efe1c68e87c5fd0fb7a5608bc48f0852421f68f8bbbd90ae8d25976b75  vllm_ascend/ascend_config.py
+diff --git a/examples/online_serving/dsv41_a5_prefill/meta.sh b/examples/online_serving/dsv41_a5_prefill/meta.sh
+new file mode 100755
+index 0000000..c610da1
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/meta.sh
+@@ -0,0 +1,10 @@
++#!/usr/bin/env bash
++set -e
++source /usr/local/Ascend/ascend-toolkit/set_env.sh
++source /usr/local/Ascend/nnal/atb/set_env.sh
++set -u
++set -o pipefail
++cd -- "$(dirname -- "$0")"
++export LD_LIBRARY_PATH="$(python3 -c 'from importlib.metadata import distribution; print(distribution("memcache-hybrid").locate_file("memcache_hybrid/lib"))')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-$PWD/mmc-meta.conf}"
++exec python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+diff --git a/examples/online_serving/dsv41_a5_prefill/mmc-local.conf b/examples/online_serving/dsv41_a5_prefill/mmc-local.conf
+new file mode 100644
+index 0000000..04f9fc7
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/mmc-local.conf
+@@ -0,0 +1,10 @@
++ock.mmc.meta_service_url = tcp://@HOST_IP@:30591
++ock.mmc.local_service.config_store_url = tcp://@HOST_IP@:30592
++ock.mmc.local_service.world_size = 256
++ock.mmc.local_service.protocol = device_urma
++ock.mmc.local_service.dram.size = 16GB
++ock.mmc.local_service.max.dram.size = 16GB
++ock.mmc.local_service.hbm.size = 0GB
++ock.mmc.local_service.max.hbm.size = 0GB
++ock.mmc.local_service.storage.enabled = false
++ock.mmc.log_level = error
+diff --git a/examples/online_serving/dsv41_a5_prefill/mmc-meta.conf b/examples/online_serving/dsv41_a5_prefill/mmc-meta.conf
+new file mode 100644
+index 0000000..fdb2278
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/mmc-meta.conf
+@@ -0,0 +1,4 @@
++ock.mmc.meta_service_url = tcp://@HOST_IP@:30591
++ock.mmc.meta_service.config_store_url = tcp://@HOST_IP@:30592
++ock.mmc.meta_service.metrics_url = http://@HOST_IP@:30593
++ock.mmc.log_level = error
+diff --git a/examples/online_serving/dsv41_a5_prefill/mode b/examples/online_serving/dsv41_a5_prefill/mode
+new file mode 100644
+index 0000000..d00491f
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/mode
+@@ -0,0 +1 @@
++1
+diff --git a/examples/online_serving/dsv41_a5_prefill/run.sh b/examples/online_serving/dsv41_a5_prefill/run.sh
+new file mode 100755
+index 0000000..ae40cfb
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/run.sh
+@@ -0,0 +1,30 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")"
++recipe="$PWD"
++cd ../../..
++: "${HOST_IP:?Set HOST_IP}" "${NIC:?Set NIC}" "${MODEL_DIR:?Set MODEL_DIR}"
++test -r "$MODEL_DIR/config.json"
++image=sha256:b4d729ca38d5a1c42eea5d152a3272f27ec26129bbea341d4fddc1879eb16c7f
++docker image inspect "$image" >/dev/null
++args=(--network host --shm-size=256g --ulimit memlock=-1:-1)
++for dev in /dev/davinci{0..7} /dev/davinci_manager /dev/hisi_hdc; do
++    test -c "$dev"
++    args+=(--device "$dev")
++done
++for path in /usr/local/dcmi /usr/local/bin/npu-smi /usr/local/Ascend/driver /etc/ascend_install.info; do
++    test -e "$path"
++    args+=(-v "$path:$path:ro")
++done
++while read -r digest path; do
++    [[ "$path" == vllm_ascend/*.py && "$path" != *..* ]]
++    test -r "$path"
++    args+=(-v "$PWD/$path:/branch/ascend/$path:ro")
++done < "$recipe/image-source.sha256"
++for f in start.sh serve.sh meta.sh mmc-local.conf mmc-meta.conf mode; do
++    args+=(-v "$recipe/$f:/opt/dsv41/$f:ro")
++done
++exec docker run --rm "${args[@]}" -v "$(realpath "$MODEL_DIR"):/model:ro" \
++    --entrypoint bash "$image" -ec '
++    echo "d905c9c6cb8838fc4a360367bec22b6abe05f0ab289c13aa315c3ad14c21be98  /opt/dsv41/kfp32.so" | sha256sum -c -
++    exec bash /opt/dsv41/start.sh "$@"' bash "$HOST_IP" "$NIC" /model
+diff --git a/examples/online_serving/dsv41_a5_prefill/serve.sh b/examples/online_serving/dsv41_a5_prefill/serve.sh
+new file mode 100755
+index 0000000..fe68eb1
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/serve.sh
+@@ -0,0 +1,51 @@
++#!/usr/bin/env bash
++set -e
++source /usr/local/Ascend/ascend-toolkit/set_env.sh
++source /usr/local/Ascend/nnal/atb/set_env.sh
++set -u
++export IR_AB_DIR=/opt/dsv41
++export PYTHONPATH="/branch/vllm-src:/branch/ascend:/opt/dsv41/site${PYTHONPATH:+:$PYTHONPATH}"
++export LD_LIBRARY_PATH="/branch/system-runtime:${LD_LIBRARY_PATH:-}"
++cd -- "$(dirname -- "$0")"
++
++export VLLM_HOST_IP="${1:?请传本机业务 IP}" HCCL_IF_IP="$1"
++export GLOO_SOCKET_IFNAME=${2:-enp39s0f3}
++export TP_SOCKET_IFNAME="$GLOO_SOCKET_IFNAME" HCCL_SOCKET_IFNAME="$GLOO_SOCKET_IFNAME"
++unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY HCCL_INTRA_ROCE_ENABLE
++export VLLM_USE_V2_MODEL_RUNNER=1 PYTHONHASHSEED=0 ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
++export CPU_AFFINITY_CONF=1 HCCL_ALGO=level0:fullmesh
++export HCCL_NPU_SOCKET_PORT_RANGE=61200-61263 HCCL_IF_BASE_PORT=61300
++export HCCL_BUFFSIZE=1024 HCCL_OP_EXPANSION_MODE=CCU_SCHED HCCL_EXEC_TIMEOUT=2040 HCCL_CONNECT_TIMEOUT=1200
++export VLLM_RPC_TIMEOUT=3600000 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
++export OMP_PROC_BIND=false OMP_NUM_THREADS=10 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
++export LD_LIBRARY_PATH="$(python3 -c 'from importlib.metadata import distribution; print(distribution("memcache-hybrid").locate_file("memcache_hybrid/lib"))')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$PWD/mmc-local.conf}"
++test -r "$MMC_LOCAL_CONFIG_PATH" || { echo "缺少 $MMC_LOCAL_CONFIG_PATH" >&2; exit 1; }
++
++export VLLM_LOGGING_LEVEL=INFO
++export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
++test -r "$IR_AB_DIR/kfp32.so" && test "$(cat "$IR_AB_DIR/mode")" = 1 || exit 1
++export DSV41_PREWARM_CANNBOTDSL=1 DSV41_DSL_REPORT_DIR=/tmp/dsv41-dsl-reports
++export CANNBOTDSL_CACHE_DIR=/root/.cache/cannbotdsl/dsv41-a5-59943b958-082 CANNBOTDSL_CACHE_MEM_MAX=256
++mkdir -p "$DSV41_DSL_REPORT_DIR"
++exec vllm serve "${3:-/model}" \
++    --host "$1" --port 29400 --served-model-name dsv4_1 --api-server-count 8 --enable-logging-iteration-details --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/tmp/dsv41-profile", "torch_profiler_with_stack": false, "torch_profiler_with_memory": false}' \
++    --data-parallel-size 8 --data-parallel-size-local 8 \
++    --data-parallel-address "$1" --data-parallel-rpc-port 33361 --tensor-parallel-size 1 --enable-expert-parallel \
++    --max-model-len 1048576 --block-size 128 --max-num-seqs 16 --max-num-batched-tokens 8192 --enable-chunked-prefill \
++    --gpu-memory-utilization 0.93 --quantization deepseek_v4_fp8 --trust-remote-code \
++    --engram-config '{"cpu_offload":false,"dp_shared_memory":false,"embedding_across_dp":true}' \
++    --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-auto-tool-choice \
++    --enable-prompt-tokens-details --default-chat-template-kwargs '{"enable_thinking":false}' \
++    --enable-prefix-caching --swa-bounded-replay --enforce-eager \
++    --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
++    --enable-eplb \
++    --eplb-config '{"num_redundant_experts": 32, "window_size": 100, "step_interval": 1000, "use_async": true, "log_balancedness": true, "log_balancedness_interval": 50}' \
++    --kernel-config '{"moe_backend": "deep_gemm_mega_moe"}' --additional-config '{"enable_deepgemm_c2_projection": true, "engram_ep8_row_sharding": true, "enable_fused_mc2": 3, "enable_cpu_binding": true, "multistream_engram_overlap": true, "multistream_overlap_shared_expert": false, "multistream_dsv4_dsa_overlap": true, "eplb_config": {"mode": "dynamic", "load_collection_phase": "prefill"}, "enable_deepgemm_mega_gate": true, "enable_deepgemm_mega_mhc": true, "enable_deepgemm_mhc_fp8_handoff": true, "deepgemm_mega_moe_low_latency": false}' \
++    --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail",
++      "kv_connector_extra_config":{"connectors":[
++        {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":23270,
++         "kv_connector_extra_config":{"prefill":{"dp_size":8,"tp_size":1},"decode":{"dp_size":8,"tp_size":1}}},
++        {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer",
++         "kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}
++      ]}}'
+diff --git a/examples/online_serving/dsv41_a5_prefill/start.sh b/examples/online_serving/dsv41_a5_prefill/start.sh
+new file mode 100755
+index 0000000..37d266c
+--- /dev/null
++++ b/examples/online_serving/dsv41_a5_prefill/start.sh
+@@ -0,0 +1,24 @@
++#!/usr/bin/env bash
++set -eo pipefail
++cd /opt/dsv41
++ip=${1:?usage: start.sh HOST_IP NIC [MODEL_PATH]}
++nic=${2:?missing NIC}
++model=${3:-/model}
++test -r "$model/config.json" || { echo "Mount model at $model"; exit 2; }
++python3 -c 'import ipaddress,sys,socket;ipaddress.IPv4Address(sys.argv[1]);socket.if_nametoindex(sys.argv[2])' "$ip" "$nic"
++work=$(mktemp -d /tmp/dsv41.XXXXXX)
++for f in mmc-local.conf mmc-meta.conf;do sed "s/@HOST_IP@/$ip/g" "$f" >"$work/$f";done
++export MMC_LOCAL_CONFIG_PATH="$work/mmc-local.conf" MMC_META_CONFIG_PATH="$work/mmc-meta.conf"
++bash meta.sh >"$work/meta.log" 2>&1 & meta=$!
++cleanup(){ kill -TERM "$meta" 2>/dev/null || true; if [[ -n "${server:-}" ]];then kill -TERM "$server" 2>/dev/null || true;fi; }
++trap cleanup EXIT
++trap 'exit 143' TERM INT
++echo "MMC log $work/meta.log"
++for i in {1..120};do
++ kill -0 "$meta" || { tail "$work/meta.log";exit 1; }
++ if python3 -c 'import socket,sys; s=[socket.create_connection((sys.argv[1],p),1) for p in (30591,30592)]' "$ip" 2>/dev/null;then ready=1;break;fi
++ sleep 1
++done
++test "${ready:-0}" = 1 || exit 1
++bash serve.sh "$ip" "$nic" "$model" & server=$!
++wait "$server"
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index dc2a162..a03de9a 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -724,6 +724,7 @@ class AscendConfig:
+     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
+     mega_moe_max_tokens: int = 0
+     deepgemm_mega_moe_low_latency: bool | None = None
++    engram_ep8_row_sharding: bool = False
+     enable_deepgemm_mega_gate: bool = False
+     enable_deepgemm_mhc_fp8_handoff: bool = False
+     ascend_log_path: str = dataclasses.field(
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 41d0584..8161f11 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -1191,6 +1191,10 @@ class AscendDSAV41Impl:
+                 maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
+                 return output
+             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
++            from .ir_ab import apply as ir_apply
++            if ir_apply(self, attn, attention_output, cos, sin, output, hidden_states, metadata.swa):
++                maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
++                return output
+             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+         else:
+             heads = attn.n_local_heads
+diff --git a/vllm_ascend/attention/ir_ab.py b/vllm_ascend/attention/ir_ab.py
+new file mode 100644
+index 0000000..bfcdad5
+--- /dev/null
++++ b/vllm_ascend/attention/ir_ab.py
+@@ -0,0 +1,43 @@
++import ctypes as ct,torch,torch_npu,sys,os
++lib=ct.CDLL(os.environ['IR_AB_DIR']+'/kfp32.so')
++lib.launch.argtypes=[ct.c_void_p]*6+[ct.c_int]*2
++lib.launch.restype=None
++def fused(x,c,s,B=8192):
++ n=len(x)
++ assert x.shape==(n,64,512) and x.dtype==torch.bfloat16 and c.dtype==s.dtype==torch.float32 and all(v.is_contiguous() and v.device==x.device for v in (x,c,s)) and c.numel()==s.numel()==n*64 and x.device.type=='npu'
++ y=torch.empty((n,8,4096),device=x.device,dtype=torch.float8_e4m3fn)
++ e=torch.empty((n,8,64,2),device=x.device,dtype=torch.uint8)
++ lib.launch(torch.npu.current_stream().npu_stream,*[i.data_ptr() for i in (x,c,s,y,e)],n,64)
++ return y,e
++import mmap
++base=os.environ['IR_AB_DIR']
++mode=mmap.mmap(os.open(base+'/mode',os.O_RDONLY),1,access=mmap.ACCESS_READ)
++prev=None
++count=0
++def apply(impl,attn,x,c,s,out,hidden,meta):
++ global prev,count
++ flag=mode[0]
++ if flag!=prev:
++  prev=flag;count=0
++ if flag==48 or not meta.num_prefills:return False
++ n=x.shape[0]
++ p=attn.dsa_attn.dsa_attn.impl
++ if not count:
++  print("IR_SHAPE",flag,x.shape,c.shape,s.shape,x.dtype,c.dtype,s.dtype,x.stride(),c.stride(),hidden.shape,p.support_fp8_attention,flush=True)
++  count=1
++ if impl.enable_deepgemm_wo_projection or not p.support_fp8_attention or not hasattr(p.wo_a,'weight_scale') or n!=hidden.shape[0] or x.numel()!=n*32768 or c.numel()!=n*64 or s.numel()!=n*64 or x.dtype!=torch.bfloat16 or c.dtype!=torch.float32 or s.dtype!=torch.float32 or not all(v.is_contiguous() for v in (x,c,s)):return False
++ y,e=fused(x.view(n,64,512),c,s)
++ if flag==50:
++  if count<=8:
++   z=x.clone()
++   impl._apply_rotary(attn,z,c,s,inverse=True)
++   a,b=torch_npu.npu_dynamic_mx_quant(z.view(n,8,4096),dst_type=torch.float8_e4m3fn)
++   f=p._wo_a_bmm(y,e);g=p._wo_a_bmm(a,b)
++   diff=[(i!=j).sum().item() for i,j in [(a.view(torch.uint8),y.view(torch.uint8)),(b.view(torch.uint8),e),(f,g)]]
++   print("IR_DIFF",os.getpid(),n,diff,flush=True)
++   count+=1
++  return False
++ if count==1:
++  print("IR_ACTIVE",os.getpid(),n,flush=True);count+=1
++ p._forward_o_proj(y,out,act_scale=e)
++ return True
+diff --git a/vllm_ascend/models/deepseek_v41/c2_projection.py b/vllm_ascend/models/deepseek_v41/c2_projection.py
+index f997d21..7ec908e 100644
+--- a/vllm_ascend/models/deepseek_v41/c2_projection.py
++++ b/vllm_ascend/models/deepseek_v41/c2_projection.py
+@@ -1,37 +1,38 @@
+ """Packed BF16 C2 score and KV projection with FP32 accumulation."""
+ 
+ from functools import cache
++import time
+ 
+ import torch
+ 
+ from vllm_ascend.ops.deepgemm import compile_deepgemm_kernels, load_deepgemm
+ 
+-# Exact production verification and prefill sizes checked with checkpoint weights.
+-C2_PROJECTION_ROWS = (128, 256, 512, 1024)
++# M is dynamic but the selected tile is part of the JIT key.
++C2_FALLBACK_MAX_M = 192
++
+ 
+ 
+ @cache
+ def warmup_c2_projection(device, max_tokens):
+-    rows_to_compile = tuple(m for m in C2_PROJECTION_ROWS if m <= max_tokens)
+-    if not rows_to_compile:
+-        return rows_to_compile
++    if max_tokens <= C2_FALLBACK_MAX_M:
++        return range(0)
++    first = C2_FALLBACK_MAX_M + 1
++    rows_to_compile = range(first, max_tokens + 1)
++    start = time.monotonic()
++    print(f"C2_PRECOMPILE start {first}..{max_tokens} device={device}", flush=True)
++    # Meta tensors only. Let the native compiler deduplicate by generated code.
+     with compile_deepgemm_kernels(device) as dg:
+         weight = torch.empty((1024, 5120), dtype=torch.bfloat16)
+         for rows in rows_to_compile:
+             x = torch.empty((rows, 5120), dtype=torch.bfloat16)
+             out = torch.empty((rows, 1024), dtype=torch.float32)
+             dg.bf16_gemm_nt(x, weight, out)
++    print(f"C2_PRECOMPILE complete {first}..{max_tokens} count={len(rows_to_compile)} device={device} elapsed={time.monotonic()-start:.2f}s", flush=True)
+     return rows_to_compile
+ 
+ 
+-@torch.library.custom_op("dsv41_decode::c2_project", mutates_args=(), device_types="npu")
+ def c2_project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+     out = x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+     if x.shape[0]:
+         load_deepgemm().bf16_gemm_nt(x, weight, out)
+     return out
+-
+-
+-@c2_project.register_fake
+-def _fake(x, weight):
+-    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+diff --git a/vllm_ascend/models/deepseek_v41/cannbot_warmup.py b/vllm_ascend/models/deepseek_v41/cannbot_warmup.py
+new file mode 100644
+index 0000000..795461e
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v41/cannbot_warmup.py
+@@ -0,0 +1,43 @@
++"""Warm the actual per-worker CannBotDSL callable caches, without launching kernels."""
++from functools import cache
++from importlib import import_module
++import os
++import time
++
++
++@cache
++def warmup_dsv41_dsl():
++    start = time.monotonic()
++    reports = os.environ.get("DSV41_DSL_REPORT_DIR")
++    if reports:
++        os.environ["CANNBOTDSL_NATIVE_BINARY_REPORT"] = os.path.join(
++            reports, f"worker-{os.getpid()}.json"
++        )
++    q = import_module("ops.indexer_prologue_qw")
++    mla = import_module("ops.mixed_quant_sparse_flash_mla")
++    qli = import_module("ops.quant_lightning_indexer")
++    qsli = import_module("ops.quant_sparse_lightning_indexer")
++    geo = q.Geometry(q.FROZEN_DIM, q.FROZEN_Q_LORA, q.FROZEN_N_HEADS,
++                     q.FROZEN_D, q.FROZEN_DR, q.resolve_cube_cores(), True)
++    buckets = q._buckets_cached(geo)
++    print(f"DSL_WARM start pid={os.getpid()} buckets={len(buckets)}", flush=True)
++    for plan, lo, hi in buckets:
++        op = q.IndexerPrologueQw(plan.t, geo.dim, geo.q_lora, geo.n_heads,
++                                geo.d, geo.dr, geo.cube_cores, t_dyn=True, tile_plan=plan)
++        q._run_for(op, geo)
++    for compressed in (False, True):
++        for mode in ("local32", "pipe32"):
++            mla._get_compiled_variant(compressed, True, compressed, False, mode)
++    print(f"DSL_WARM MLA done pid={os.getpid()}", flush=True)
++    for args in QLI_PROFILES:
++        qli._get_compiled_fused_runner(*args)
++    qsli._get_compiled_fused_runner(16384, 512, 2048, 3, 1, True, True, True, True, False, 128, 8)
++    print(f"DSL_WARM complete pid={os.getpid()} qw={len(buckets)} mla=4 "
++          f"qli={len(QLI_PROFILES)} qsli=1 elapsed={time.monotonic()-start:.2f}s", flush=True)
++
++
++QLI_PROFILES = (
++    (512, True, 2048, 3, 1, True, True, True, True, 128, 8, 32, 6, False, False),
++    (512, False, 1, 3, 2, True, True, True, True, 64, 8, 32, 6, False, False),
++    (512, False, 1, 3, 2, True, True, True, True, 64, 8, 32, 6, True, False),
++)
+diff --git a/vllm_ascend/models/deepseek_v41/compressor.py b/vllm_ascend/models/deepseek_v41/compressor.py
+index 3f13708..35ea8aa 100644
+--- a/vllm_ascend/models/deepseek_v41/compressor.py
++++ b/vllm_ascend/models/deepseek_v41/compressor.py
+@@ -29,7 +29,7 @@ class DeepseekV41Compressor(nn.Module):
+             and is_950()
+         )
+         self.register_buffer("decode_weight", None, persistent=False)
+-        self.c2_projection_rows: tuple[int, ...] = ()
++        self.c2_projection_rows: range = range(0)
+         self.ratio = ratio
+         self.width = config.head_dim
+         dim = config.hidden_size
+@@ -70,6 +70,10 @@ class DeepseekV41Compressor(nn.Module):
+             from vllm_ascend.models.deepseek_v41.c2_projection import warmup_c2_projection
+ 
+             rows = warmup_c2_projection(device, max_tokens)
++            import os
++            if os.getenv("DSV41_PREWARM_CANNBOTDSL") == "1":
++                from .cannbot_warmup import warmup_dsv41_dsl
++                warmup_dsv41_dsl()
+             if rows:
+                 self.refresh_packed_c2()
+             self.c2_projection_rows = rows
+diff --git a/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py b/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
+index 3557ad8..cd99caa 100644
+--- a/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
++++ b/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
+@@ -90,6 +90,10 @@ class EngramEpdBuffer:
+             max_tokens,
+             self.num_heads,
+         )
++        if getattr(tables[0], "stage_ep8", False):
++            torch.npu.synchronize()
++            torch.npu.empty_cache()
++            logger.info("EP8 before DeepEP free=%.3f GiB", torch.npu.mem_get_info()[0] / 2**30)
+         runtime = EngramBuffer(
+             group=self.group.device_group,
+             num_gpu_bytes=num_gpu_bytes,
+@@ -103,7 +107,16 @@ class EngramEpdBuffer:
+         self.runtime = runtime
+         try:
+             runtime.set_config(entries_per_layer, self.hidden, max_tokens, self.num_heads, self.dtype, num_sf_packs)
+-            weights = [table.weight.detach().to(device=device, non_blocking=True).contiguous() for table in tables]
++            # The matched DeepEP-Ascend extension accepts CPU sources for synchronous H2D.
++            weights = [
++                table.weight.detach().contiguous() if getattr(table, "stage_ep8", False)
++                else table.weight.detach().to(device=device, non_blocking=True).contiguous()
++                for table in tables
++            ]
++            if getattr(tables[0], "stage_ep8", False):
++                if any(not w.is_cpu for w in weights):
++                    raise RuntimeError("EP8 staging unexpectedly materialized on NPU")
++                logger.info("EP8 CPU staging rows=%s, HBM destination, max_tokens=%d", entries_per_layer, max_tokens)
+             scales = self._gather_scales(device) if num_sf_packs else None
+             runtime.write(weights, sfs=scales)
+             # The source tensors may be host-UVA aliases.  Fence the HBM copy
+diff --git a/vllm_ascend/models/deepseek_v41/engram/embedding.py b/vllm_ascend/models/deepseek_v41/engram/embedding.py
+index 193dc16..0befa8e 100644
+--- a/vllm_ascend/models/deepseek_v41/engram/embedding.py
++++ b/vllm_ascend/models/deepseek_v41/engram/embedding.py
+@@ -152,7 +152,16 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
+         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
+             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
+         group = get_engram_dp_group()
+-        remote_row_fetch = (
++        from vllm_ascend.ascend_config import get_ascend_config
++
++        self.stage_ep8 = getattr(get_ascend_config(), "engram_ep8_row_sharding", False)
++        if self.stage_ep8 and (
++            group is None or group.world_size != 8 or get_tensor_model_parallel_world_size() != 1
++            or cpu_offload or dp_shared_memory or storage_dtype != torch.float8_e4m3fn
++            or len(head_sizes) != 24 or dim != 256
++        ):
++            raise ValueError("EP8 row staging requires EDP8 TP1 and native 24x256 MXFP8 on device")
++        remote_row_fetch = self.stage_ep8 or (
+             group is not None and not cpu_offload and not dp_shared_memory
+             and len(head_sizes) % (get_tensor_model_parallel_world_size() * group.world_size) != 0
+         )
+@@ -188,7 +197,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
+         # A large EP group can outnumber the hash heads.  In that topology
+         # head sharding would leave ranks idle, so the full flattened table is
+         # split by rows and DeepEP supplies remote rows at lookup time.
+-        self.edp_row_sharded = (
++        self.edp_row_sharded = self.stage_ep8 or (
+             self.dp_size > 1
+             and self._edp_group is not None
+             and self.n_hash_cols % (self.tp_size * self.dp_size) != 0
+@@ -319,7 +328,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
+                 # Engram lookups) before the checkpoint is read, and a table of
+                 # uninitialised rows poisons the stream enough to break the MoE
+                 # routing later in that same forward.
+-                torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
++                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu" if self.stage_ep8 else device),
+                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
+             )
+         if self.local_vmm:
+-- 
+2.52.0.windows.1
+
